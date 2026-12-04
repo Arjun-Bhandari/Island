@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds Island.app in release mode and packages it as a .dmg (for the site) and a .zip (for install.sh).
-# Unsigned (ad-hoc signed) — friends right-click > Open the first time.
+# With SIGN_IDENTITY + NOTARY_KEY_PATH/NOTARY_KEY_ID/NOTARY_ISSUER_ID set (CI does this), the app and dmg are
+# Developer ID signed, notarized and stapled. Without them it falls back to an ad-hoc signed local build.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,11 +38,31 @@ for bundle in "$BUILD_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
-echo "==> Ad-hoc signing (no Developer account needed)..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist")
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+
+# stapler fails when Apple rejected the submission, so set -e stops the build on a bad notarization.
+notarize() {
+    echo "==> Notarizing $(basename "$1")..."
+    xcrun notarytool submit "$1" \
+        --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait
+    xcrun stapler staple "$2"
+}
+
+if [ -n "$SIGN_IDENTITY" ]; then
+    echo "==> Signing with $SIGN_IDENTITY (hardened runtime)..."
+    codesign --force --options runtime --timestamp \
+        --entitlements Resources/Island.entitlements --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    NOTARY_ZIP="$DIST_DIR/notarize.zip"
+    ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
+    notarize "$NOTARY_ZIP" "$APP_BUNDLE"
+    rm -f "$NOTARY_ZIP"
+else
+    echo "==> Ad-hoc signing (set SIGN_IDENTITY for a notarized build)..."
+    codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 
 echo "==> Zipping for distribution..."
-VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist")
 ZIP_PATH="$DIST_DIR/$APP_NAME-$VERSION.zip"
 rm -f "$ZIP_PATH"
 ditto -c -k --keepParent "$APP_BUNDLE" "$ZIP_PATH"
@@ -60,6 +81,10 @@ fi
 DMG_PATH="$DIST_DIR/$APP_NAME-$VERSION.dmg"
 rm -f "$DMG_PATH"
 "$DMG_VENV/bin/dmgbuild" -s scripts/dmg-settings.py -D app="$APP_BUNDLE" "$APP_NAME" "$DMG_PATH"
+if [ -n "$SIGN_IDENTITY" ]; then
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
+    notarize "$DMG_PATH" "$DMG_PATH"
+fi
 LATEST_DMG="$DIST_DIR/$APP_NAME.dmg"
 cp "$DMG_PATH" "$LATEST_DMG"
 
@@ -70,5 +95,3 @@ echo "  Zip: $ZIP_PATH"
 echo "  Dmg: $DMG_PATH"
 echo "  Zip: $LATEST_ZIP  (install.sh downloads this)"
 echo "  Dmg: $LATEST_DMG  (the site's download button links to this)"
-echo ""
-echo "First launch on another Mac: System Settings > Privacy & Security > Open Anyway (unsigned build)."

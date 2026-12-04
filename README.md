@@ -2,7 +2,7 @@
 
 A notch-based productivity hub for macOS. Hover your MacBook's notch and get a todo list, a script runner, a dev-folder cleanup tool, and a live system monitor — no other app to open, mostly no mouse required.
 
-Built for personal use and a few friends. Free, open source, unsigned.
+Built for personal use and a few friends. Free, open source, signed and notarized by Apple.
 
 ## Features
 
@@ -22,9 +22,9 @@ Built for personal use and a few friends. Free, open source, unsigned.
 curl -fsSL https://raw.githubusercontent.com/Arjun-Bhandari/Island/main/scripts/install.sh | bash
 ```
 
-It downloads the latest release into `/Applications`, clears the quarantine flag (so the unsigned build isn't blocked), and opens Island.
+It downloads the latest release into `/Applications` and opens Island.
 
-**Manual** — download `Island.dmg` from [Releases](https://github.com/Arjun-Bhandari/Island/releases/latest), open it and drag Island into Applications. Because the build is unsigned, macOS blocks the first launch: open **System Settings → Privacy & Security** and click **Open Anyway** (on macOS 14 you can also right-click the app → Open). If Island isn't in Applications, the welcome tour offers to move it there for you.
+**Manual** — download `Island.dmg` from [Releases](https://github.com/Arjun-Bhandari/Island/releases/latest), open it and drag Island into Applications. If Island isn't in Applications, the welcome tour offers to move it there for you.
 
 On first launch a short welcome tour walks through the features and keyboard shortcuts and lets you turn on Launch at Login. Replay it any time from **Settings → Welcome tour**.
 
@@ -71,7 +71,9 @@ Each module follows the same shape: a `@Observable` store (state + persistence t
 ./scripts/build-app.sh
 ```
 
-This builds a release binary, assembles `Island.app` with the icon and `Info.plist`, ad-hoc signs it (no Apple Developer account needed), and packages it as `Island.dmg` (drag-to-Applications disk image) and `Island.zip` in `dist/`.
+This builds a release binary, assembles `Island.app` with the icon and `Info.plist`, signs it, and packages it as `Island.dmg` (drag-to-Applications disk image) and `Island.zip` in `dist/`.
+
+Locally the app is ad-hoc signed, so no Apple Developer account is needed. The release workflow sets `SIGN_IDENTITY` and the `NOTARY_*` variables, which turns on Developer ID signing with the hardened runtime, notarization and stapling for both the app and the dmg (see the secrets listed in [#3](https://github.com/Arjun-Bhandari/Island/issues/3)).
 
 ## Landing page
 
@@ -79,7 +81,6 @@ The marketing site lives in [`site/`](site/) — see its own README for details.
 
 ## Known limitations
 
-- Unsigned build — Gatekeeper blocks the first manual launch (see Install above; the one-line installer avoids this).
 - No auto-update; check [Releases](https://github.com/Arjun-Bhandari/Island/releases) for new versions.
 - Dev Cleanup's scan is a manual/background process, not a filesystem watcher — reclaimable size can drift between scans.
 
