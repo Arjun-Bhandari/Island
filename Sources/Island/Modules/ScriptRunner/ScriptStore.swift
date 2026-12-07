@@ -15,6 +15,23 @@ final class ScriptStore {
     /// it orphaned — which is exactly what caused the EADDRINUSE problem.
     private var runningProcesses: [UUID: Process] = [:]
 
+    /// Output of the most recent run per script, read live off the pipe as
+    /// it's produced. Lives on the store (not view-local @State) so it
+    /// survives the notch collapsing/expanding — DynamicNotchKit recreates
+    /// the expanded view on every hover, which would otherwise wipe it.
+    private(set) var logs: [UUID: [String]] = [:]
+    /// Which script rows have their log console expanded — same
+    /// persistence reasoning as `logs`.
+    var expandedLogs: Set<UUID> = []
+    private var logCarry: [UUID: String] = [:]
+    private let maxLogLines = 300
+
+    /// A run only finishes once BOTH the pipe has hit EOF and the process
+    /// has exited — reading either alone is racy and can finalize status
+    /// before the last chunk of output has been read.
+    private var pipeClosed: [UUID: Bool] = [:]
+    private var pendingExitCode: [UUID: Int32] = [:]
+
     init() {
         scripts = Persistence.load([ScriptItem].self, from: Self.filename, default: [])
         registerRunShortcuts()
@@ -76,6 +93,11 @@ final class ScriptStore {
         stop(item) // never leave a running process orphaned behind a deleted entry
         scripts.removeAll { $0.id == item.id }
         statuses[item.id] = nil
+        logs[item.id] = nil
+        expandedLogs.remove(item.id)
+        logCarry[item.id] = nil
+        pipeClosed[item.id] = nil
+        pendingExitCode[item.id] = nil
         KeyboardShortcuts.reset(Self.runShortcutName(for: item.id)) // free the keybinding
         persist()
     }
@@ -88,6 +110,18 @@ final class ScriptStore {
         runningProcesses[item.id] != nil
     }
 
+    func logLines(for item: ScriptItem) -> [String] {
+        logs[item.id] ?? []
+    }
+
+    func toggleLogVisibility(_ item: ScriptItem) {
+        if expandedLogs.contains(item.id) {
+            expandedLogs.remove(item.id)
+        } else {
+            expandedLogs.insert(item.id)
+        }
+    }
+
     /// Drives the running-script indicator on the collapsed pill, so a
     /// long-running script stays visible even with the notch closed.
     var hasRunningScript: Bool {
@@ -95,10 +129,17 @@ final class ScriptStore {
     }
 
     /// Runs the command through the user's login shell so aliases/PATH from
-    /// their profile resolve the same way they would in Terminal.
+    /// their profile resolve the same way they would in Terminal. Output is
+    /// read asynchronously off the pipe as it's produced (not just captured
+    /// at exit), so the log console can show it live while the script runs.
     func run(_ item: ScriptItem) {
         guard runningProcesses[item.id] == nil else { return }
-        statuses[item.id] = .running
+        let id = item.id
+        statuses[id] = .running
+        logs[id] = []
+        logCarry[id] = ""
+        pipeClosed[id] = false
+        pendingExitCode[id] = nil
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -109,27 +150,70 @@ final class ScriptStore {
         process.standardOutput = pipe
         process.standardError = pipe
 
-        process.terminationHandler = { [weak self] proc in
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.runningProcesses[item.id] = nil
-                if proc.terminationStatus == 0 {
-                    self.statuses[item.id] = .succeeded
-                } else {
-                    self.statuses[item.id] = .failed(output.isEmpty ? "Exit code \(proc.terminationStatus)" : output)
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    self.pipeClosed[id] = true
+                    self.finalizeIfReady(id)
+                } else if let chunk = String(data: data, encoding: .utf8) {
+                    self.ingest(chunk, for: id)
                 }
+            }
+        }
+
+        process.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.runningProcesses[id] = nil
+                self.pendingExitCode[id] = proc.terminationStatus
+                self.finalizeIfReady(id)
             }
         }
 
         do {
             try process.run()
-            runningProcesses[item.id] = process
+            runningProcesses[id] = process
         } catch {
-            statuses[item.id] = .failed(error.localizedDescription)
+            pipe.fileHandleForReading.readabilityHandler = nil
+            statuses[id] = .failed(error.localizedDescription)
+            appendLog(["Failed to start: \(error.localizedDescription)"], for: id)
         }
+    }
+
+    private func ingest(_ chunk: String, for id: UUID) {
+        let (newLines, newCarry) = ScriptLogBuffer.splitLines(from: chunk, carry: logCarry[id] ?? "")
+        logCarry[id] = newCarry
+        appendLog(newLines, for: id)
+    }
+
+    /// Finalizes status only once the pipe has hit EOF AND the process has
+    /// exited — whichever arrives second triggers this. Finalizing on exit
+    /// alone can race ahead of the last chunk of buffered output.
+    private func finalizeIfReady(_ id: UUID) {
+        guard pipeClosed[id] == true, let exitCode = pendingExitCode[id] else { return }
+        pendingExitCode[id] = nil
+
+        let remainder = logCarry[id] ?? ""
+        if !remainder.isEmpty {
+            appendLog([remainder], for: id)
+            logCarry[id] = ""
+        }
+
+        if exitCode == 0 {
+            statuses[id] = .succeeded
+        } else {
+            appendLog(["Exit \(exitCode)"], for: id)
+            statuses[id] = .failed("Exit code \(exitCode)")
+        }
+    }
+
+    private func appendLog(_ newLines: [String], for id: UUID) {
+        var lines = logs[id] ?? []
+        ScriptLogBuffer.appendBounded(newLines, to: &lines, max: maxLogLines)
+        logs[id] = lines
     }
 
     /// Stops a running script. Sends SIGTERM first (lets dev servers clean
