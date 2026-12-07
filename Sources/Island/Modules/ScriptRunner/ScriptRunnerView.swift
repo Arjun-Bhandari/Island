@@ -83,7 +83,12 @@ struct ScriptRunnerView: View {
         ScrollView {
             VStack(spacing: 6) {
                 ForEach(store.scripts) { item in
-                    ScriptRow(item: item, store: store, onEdit: { beginEdit(item) })
+                    VStack(spacing: 0) {
+                        ScriptRow(item: item, store: store, onEdit: { beginEdit(item) })
+                        if store.expandedLogs.contains(item.id) {
+                            LogConsoleView(item: item, store: store)
+                        }
+                    }
                 }
             }
         }
@@ -305,6 +310,21 @@ private struct ScriptRow: View {
                 RowIconButton(symbol: "trash", help: "Delete") { confirmDelete() }
             }
 
+            Button { store.toggleLogVisibility(item) } label: {
+                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(store.expandedLogs.contains(item.id) ? .white : .secondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        store.expandedLogs.contains(item.id) ? Color.white.opacity(0.15) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help(store.expandedLogs.contains(item.id) ? "Hide log" : "Show log")
+            .accessibilityLabel(store.expandedLogs.contains(item.id) ? "Hide log for \(item.name)" : "Show log for \(item.name)")
+
             Button { store.toggle(item) } label: {
                 Image(systemName: store.isRunning(item) ? "stop.fill" : "play.fill")
                     .font(.system(size: 11, weight: .bold))
@@ -381,6 +401,52 @@ private struct ScriptRow: View {
             try? await Task.sleep(for: .seconds(3))
             confirmingDelete = false
         }
+    }
+}
+
+// MARK: - Log console
+
+/// Read-only, auto-scrolling output for one script's most recent run.
+/// A full interactive terminal (input, ANSI progress bars) can come later —
+/// this just needs to show what happened.
+private struct LogConsoleView: View {
+    let item: ScriptItem
+    let store: ScriptStore
+
+    var body: some View {
+        let lines = store.logLines(for: item)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 1) {
+                    if lines.isEmpty {
+                        Text("No output yet.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            Text(line)
+                                .foregroundStyle(line.hasPrefix("Exit ") ? .orange : .white.opacity(0.85))
+                                .id(index)
+                        }
+                    }
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+            .frame(height: 90)
+            .background(.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            .onChange(of: lines.count) {
+                if let last = lines.indices.last {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+            }
+            .onAppear {
+                if let last = lines.indices.last {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+            }
+        }
+        .padding(.top, 4)
     }
 }
 
